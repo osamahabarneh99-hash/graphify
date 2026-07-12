@@ -17,7 +17,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -42,10 +44,18 @@ const CJ_API_BASE =
 const EBAY_API_BASE = process.env.EBAY_API_BASE || "https://api.ebay.com";
 
 // ---------------------------------------------------------------------------
-// CJ access-token cache (CJ tokens are valid for days; cache for 12h).
+// CJ access-token cache. CJ rate-limits getAccessToken to once per 5 minutes,
+// and Claude Desktop restarts this server per session — so the token is also
+// persisted to a temp file and reused across restarts (tokens last ~15 days;
+// we reuse for 24h).
 // ---------------------------------------------------------------------------
 let cjToken = null;
 let cjTokenExpiry = 0;
+
+function cjTokenCachePath(email) {
+  const key = createHash("sha256").update(email).digest("hex").slice(0, 16);
+  return join(tmpdir(), `ebay-cj-mcp-token-${key}.json`);
+}
 
 async function cjAccessToken() {
   const email = process.env.CJ_EMAIL;
@@ -59,6 +69,19 @@ async function cjAccessToken() {
   }
   if (cjToken && Date.now() < cjTokenExpiry) return cjToken;
 
+  // Reuse a token persisted by a previous run (avoids CJ's 5-minute
+  // getAccessToken rate limit when the server restarts).
+  try {
+    const cached = JSON.parse(readFileSync(cjTokenCachePath(email), "utf8"));
+    if (cached.token && Date.now() < cached.expiry) {
+      cjToken = cached.token;
+      cjTokenExpiry = cached.expiry;
+      return cjToken;
+    }
+  } catch {
+    /* no cached token — request a fresh one */
+  }
+
   const res = await fetch(`${CJ_API_BASE}/authentication/getAccessToken`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -69,11 +92,21 @@ async function cjAccessToken() {
   if (!res.ok || !token) {
     throw new Error(
       `CJ auth failed (HTTP ${res.status}): ${JSON.stringify(body).slice(0, 300)}. ` +
-        "Check CJ_EMAIL / CJ_API_KEY, and that API access is enabled on your CJ account."
+        "Check CJ_EMAIL / CJ_API_KEY, and that API access is enabled on your CJ account. " +
+        "Note: CJ allows requesting a new token only once every 5 minutes — if you just " +
+        "restarted, wait 5 minutes and try again."
     );
   }
   cjToken = token;
-  cjTokenExpiry = Date.now() + 12 * 60 * 60 * 1000;
+  cjTokenExpiry = Date.now() + 24 * 60 * 60 * 1000;
+  try {
+    writeFileSync(
+      cjTokenCachePath(email),
+      JSON.stringify({ token: cjToken, expiry: cjTokenExpiry })
+    );
+  } catch {
+    /* cache write is best-effort */
+  }
   return token;
 }
 
